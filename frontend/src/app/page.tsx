@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
+  API_BASE,
   fetchIncidentDetail,
   fetchIncidents,
   fetchStats,
@@ -57,8 +58,11 @@ export default function CrashLensDashboard() {
       } else {
         setSelected(null);
       }
-    } catch {
-      setErrorBanner("Cannot reach CrashLens Backend API at localhost:8000. Start FastAPI first.");
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : "Network error";
+      setErrorBanner(
+        `Cannot reach CrashLens Backend at ${API_BASE} (${detail}). If using Render free tier, wait ~30s for it to wake up and click Refresh.`
+      );
     } finally {
       setLoading(false);
     }
