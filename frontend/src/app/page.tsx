@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import {
   API_BASE,
   fetchIncidentDetail,
@@ -8,35 +8,58 @@ import {
   fetchStats,
   Incident,
   IncidentDetail,
+  ingestCustomLog,
   simulateCrash,
   StatsOverview,
   triggerAnalysis,
   updateIncidentStatus,
 } from "../lib/api";
 
-const SEVERITY_COLORS: Record<string, string> = {
-  critical: "bg-red-500/15 text-red-400 border-red-500/30",
-  high: "bg-orange-500/15 text-orange-400 border-orange-500/30",
-  medium: "bg-amber-500/15 text-amber-300 border-amber-500/30",
-  low: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+const SEV_DOT: Record<string, string> = {
+  critical: "bg-red-500",
+  high: "bg-orange-400",
+  medium: "bg-amber-400",
+  low: "bg-sky-400",
 };
 
-const STATUS_COLORS: Record<string, string> = {
-  open: "bg-rose-500/15 text-rose-300 border-rose-500/30",
-  investigating: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30",
-  resolved: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+const SEV_TEXT: Record<string, string> = {
+  critical: "text-red-400",
+  high: "text-orange-400",
+  medium: "text-amber-300",
+  low: "text-sky-400",
 };
 
-export default function CrashLensDashboard() {
+export default function CrashLensWorkbench() {
   const [stats, setStats] = useState<StatsOverview | null>(null);
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [selected, setSelected] = useState<IncidentDetail | null>(null);
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [searchQuery, setSearchQuery] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(true);
-  const [simulating, setSimulating] = useState<string | null>(null);
-  const [analyzing, setAnalyzing] = useState<boolean>(false);
-  const [activeTab, setActiveTab] = useState<"diagnosis" | "stack" | "ml">("diagnosis");
+  const [connected, setConnected] = useState<boolean>(true);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<"diagnosis" | "stack" | "ml">("diagnosis");
+  const [analyzing, setAnalyzing] = useState<boolean>(false);
+  const [simulating, setSimulating] = useState<boolean>(false);
+  const [copiedFix, setCopiedFix] = useState<boolean>(false);
+  const [copiedSdk, setCopiedSdk] = useState<boolean>(false);
+
+  // Modals
+  const [showIngestModal, setShowIngestModal] = useState<boolean>(false);
+  const [showSdkModal, setShowSdkModal] = useState<boolean>(false);
+  const [submittingCustom, setSubmittingCustom] = useState<boolean>(false);
+
+  // Custom log form state
+  const [customService, setCustomService] = useState("orders-api");
+  const [customEnv, setCustomEnv] = useState("production");
+  const [customErrorType, setCustomErrorType] = useState("ValueError");
+  const [customRepo, setCustomRepo] = useState("sohammore11/crashlens");
+  const [customSeverity, setCustomSeverity] = useState<"critical" | "high" | "medium" | "low">("high");
+  const [customMessage, setCustomMessage] = useState("invalid literal for int() with base 10: 'NaN'");
+  const [customTrace, setCustomTrace] = useState(
+    'Traceback (most recent call last):\n  File "/app/api/orders.py", line 64, in create_order\n    qty = int(payload["quantity"])\nValueError: invalid literal for int() with base 10: \'NaN\''
+  );
 
   const loadAll = useCallback(async () => {
     try {
@@ -46,22 +69,22 @@ export default function CrashLensDashboard() {
       ]);
       setStats(statsData);
       setIncidents(incData);
+      setConnected(true);
       setErrorBanner(null);
 
       if (incData.length > 0) {
         const targetId =
-          selected && incData.some((i) => i.id === selected.id)
-            ? selected.id
-            : incData[0].id;
+          selected && incData.some((i) => i.id === selected.id) ? selected.id : incData[0].id;
         const detail = await fetchIncidentDetail(targetId);
         setSelected(detail);
       } else {
         setSelected(null);
       }
     } catch (err) {
+      setConnected(false);
       const detail = err instanceof Error ? err.message : "Network error";
       setErrorBanner(
-        `Cannot reach CrashLens Backend at ${API_BASE} (${detail}). If using Render free tier, wait ~30s for it to wake up and click Refresh.`
+        `Unable to reach ${API_BASE} (${detail}). If Render is waking up, wait ~30s and click Refresh.`
       );
     } finally {
       setLoading(false);
@@ -73,6 +96,17 @@ export default function CrashLensDashboard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [statusFilter]);
 
+  const filteredIncidents = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return incidents;
+    return incidents.filter(
+      (i) =>
+        i.title.toLowerCase().includes(q) ||
+        i.service_name.toLowerCase().includes(q) ||
+        i.error_type.toLowerCase().includes(q)
+    );
+  }, [incidents, searchQuery]);
+
   async function handleSelect(id: number) {
     try {
       const detail = await fetchIncidentDetail(id);
@@ -83,21 +117,48 @@ export default function CrashLensDashboard() {
   }
 
   async function handleSimulate(kind: "division" | "keyerror" | "timeout") {
-    setSimulating(kind);
+    setSimulating(true);
     try {
       const res = await simulateCrash(kind);
-      // Small delay so background AI analysis finishes before refresh
       setTimeout(async () => {
         await loadAll();
         if (res.incident_id) {
           const detail = await fetchIncidentDetail(res.incident_id);
           setSelected(detail);
         }
-        setSimulating(null);
-      }, 450);
+        setSimulating(false);
+      }, 500);
     } catch {
-      setErrorBanner("Simulation failed — ensure backend is running.");
-      setSimulating(null);
+      setErrorBanner(`Failed to send event to ${API_BASE}`);
+      setSimulating(false);
+    }
+  }
+
+  async function handleCustomSubmit(e: FormEvent) {
+    e.preventDefault();
+    setSubmittingCustom(true);
+    try {
+      const res = await ingestCustomLog({
+        service_name: customService,
+        environment: customEnv,
+        error_type: customErrorType,
+        message: customMessage,
+        stack_trace: customTrace,
+        github_repo: customRepo,
+        severity: customSeverity,
+      });
+      setShowIngestModal(false);
+      setTimeout(async () => {
+        await loadAll();
+        if (res.incident_id) {
+          const detail = await fetchIncidentDetail(res.incident_id);
+          setSelected(detail);
+        }
+        setSubmittingCustom(false);
+      }, 600);
+    } catch {
+      setErrorBanner("Failed to ingest custom error log.");
+      setSubmittingCustom(false);
     }
   }
 
@@ -120,51 +181,76 @@ export default function CrashLensDashboard() {
     }
   }
 
+  function copyFix() {
+    if (!selected?.analysis?.suggested_fix) return;
+    navigator.clipboard.writeText(selected.analysis.suggested_fix);
+    setCopiedFix(true);
+    setTimeout(() => setCopiedFix(false), 1500);
+  }
+
+  const sdkSnippet = `import traceback, httpx
+
+def capture_exception(exc: Exception, service: str = "my-api", repo: str = "owner/repo"):
+    httpx.post("${API_BASE}/api/v1/logs", json={
+        "service_name": service,
+        "environment": "production",
+        "error_type": type(exc).__name__,
+        "message": str(exc),
+        "stack_trace": traceback.format_exc(),
+        "github_repo": repo,
+        "severity": "high",
+        "auto_analyze": True,
+    })`;
+
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      {/* Top Bar */}
-      <header className="border-b border-slate-800 bg-slate-900/70 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-6 py-4">
+    <div className="min-h-screen bg-[#09090b] text-zinc-100">
+      {/* Slim Developer Topbar */}
+      <header className="sticky top-0 z-20 border-b border-zinc-800/80 bg-[#09090b]/90 backdrop-blur">
+        <div className="mx-auto flex h-14 max-w-[1400px] items-center justify-between gap-4 px-5">
           <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-600 font-bold text-white shadow">
-              CL
+            <div className="flex items-center gap-2">
+              <span className="h-2.5 w-2.5 rounded-sm bg-emerald-400" />
+              <span className="font-mono text-sm font-semibold tracking-tight text-white">
+                crashlens
+              </span>
             </div>
-            <div>
-              <h1 className="text-lg font-semibold tracking-tight text-white">
-                CrashLens <span className="text-xs font-normal text-indigo-400">AI Bug Detective</span>
-              </h1>
-              <p className="text-xs text-slate-400">
-                ML Log Deduplication + GitHub Commit Correlation + LLM Root-Cause Analysis
-              </p>
+            <span className="hidden text-zinc-700 sm:inline">/</span>
+            <div className="hidden items-center gap-1.5 rounded-full border border-zinc-800 bg-zinc-900/70 px-2.5 py-0.5 text-[11px] text-zinc-400 sm:flex">
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  connected ? "bg-emerald-400" : "bg-red-500"
+                }`}
+              />
+              <span>{connected ? "API Live" : "Disconnected"}</span>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="mr-1 text-xs font-medium text-slate-400">Simulate Crash:</span>
+          <div className="flex flex-1 max-w-sm items-center">
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Filter by error, service, message..."
+              className="w-full rounded-md border border-zinc-800 bg-zinc-900/60 px-3 py-1.5 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-zinc-600"
+            />
+          </div>
+
+          <div className="flex items-center gap-2">
             <button
-              onClick={() => handleSimulate("division")}
-              disabled={simulating !== null}
-              className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-1.5 text-xs font-medium text-red-300 transition hover:bg-red-500/20 disabled:opacity-50"
+              onClick={() => setShowSdkModal(true)}
+              className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-300 transition hover:border-zinc-700 hover:text-white"
             >
-              {simulating === "division" ? "Sending..." : "ZeroDivision"}
+              SDK / cURL
             </button>
             <button
-              onClick={() => handleSimulate("keyerror")}
-              disabled={simulating !== null}
-              className="rounded-md border border-orange-500/40 bg-orange-500/10 px-3 py-1.5 text-xs font-medium text-orange-300 transition hover:bg-orange-500/20 disabled:opacity-50"
+              onClick={() => setShowIngestModal(true)}
+              className="rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-white"
             >
-              {simulating === "keyerror" ? "Sending..." : "Webhook KeyError"}
-            </button>
-            <button
-              onClick={() => handleSimulate("timeout")}
-              disabled={simulating !== null}
-              className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 transition hover:bg-amber-500/20 disabled:opacity-50"
-            >
-              {simulating === "timeout" ? "Sending..." : "DB Timeout"}
+              + Ingest Error
             </button>
             <button
               onClick={loadAll}
-              className="ml-2 rounded-md border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
+              className="rounded-md border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-400 transition hover:border-zinc-700 hover:text-zinc-200"
             >
               Refresh
             </button>
@@ -172,306 +258,369 @@ export default function CrashLensDashboard() {
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl px-6 py-6">
+      <main className="mx-auto max-w-[1400px] px-5 py-5">
         {errorBanner && (
-          <div className="mb-6 rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-300">
-            {errorBanner}
+          <div className="mb-4 flex items-center justify-between rounded-md border border-red-900/60 bg-red-950/30 px-3.5 py-2.5 text-xs text-red-300">
+            <span>{errorBanner}</span>
+            <button onClick={loadAll} className="ml-4 font-medium underline hover:text-white">
+              Retry
+            </button>
           </div>
         )}
 
-        {/* KPI Cards */}
-        <section className="mb-6 grid grid-cols-2 gap-4 md:grid-cols-5">
-          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-            <p className="text-xs text-slate-400">Raw Logs Ingested</p>
-            <p className="mt-1 text-2xl font-bold text-white">{stats?.total_logs ?? 0}</p>
+        {/* Compact Telemetry Strip */}
+        <section className="mb-5 grid grid-cols-2 divide-y divide-zinc-800/80 overflow-hidden rounded-lg border border-zinc-800/80 bg-[#0d0d10] md:grid-cols-5 md:divide-x md:divide-y-0">
+          <div className="px-4 py-3">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+              Events Ingested
+            </p>
+            <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-zinc-100">
+              {stats?.total_logs ?? 0}
+            </p>
           </div>
-          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-            <p className="text-xs text-slate-400">Clustered Incidents</p>
-            <p className="mt-1 text-2xl font-bold text-indigo-400">{stats?.total_incidents ?? 0}</p>
+          <div className="px-4 py-3">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+              Unique Incidents
+            </p>
+            <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-zinc-100">
+              {stats?.total_incidents ?? 0}
+            </p>
           </div>
-          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-            <p className="text-xs text-slate-400">ML Deduplication Rate</p>
-            <p className="mt-1 text-2xl font-bold text-emerald-400">
+          <div className="px-4 py-3">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+              Deduplication
+            </p>
+            <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-emerald-400">
               {stats?.deduplication_rate_pct ?? 0}%
             </p>
           </div>
-          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-            <p className="text-xs text-slate-400">Open Incidents</p>
-            <p className="mt-1 text-2xl font-bold text-rose-400">{stats?.open_incidents ?? 0}</p>
+          <div className="px-4 py-3">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+              Unresolved
+            </p>
+            <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-orange-400">
+              {stats?.open_incidents ?? 0}
+            </p>
           </div>
-          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-            <p className="text-xs text-slate-400">Avg AI Diagnosis</p>
-            <p className="mt-1 text-2xl font-bold text-sky-400">
+          <div className="px-4 py-3">
+            <p className="text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+              Diagnosis Latency
+            </p>
+            <p className="mt-1 font-mono text-xl font-semibold tabular-nums text-zinc-200">
               {stats?.avg_analysis_latency_ms ?? 0} ms
             </p>
           </div>
         </section>
 
-        {/* Split Incident Feed & Inspector */}
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          {/* Left: Incident List */}
+        {/* Master-Detail Workbench */}
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+          {/* Left: Incident Stream */}
           <section className="lg:col-span-5">
-            <div className="rounded-xl border border-slate-800 bg-slate-900/60">
-              <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-                <h2 className="text-sm font-semibold text-white">Incidents</h2>
-                <div className="flex gap-1">
+            <div className="overflow-hidden rounded-lg border border-zinc-800/80 bg-[#0d0d10]">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 px-3.5 py-2.5">
+                <div className="flex items-center gap-1">
                   {["all", "open", "investigating", "resolved"].map((st) => (
                     <button
                       key={st}
                       onClick={() => setStatusFilter(st)}
-                      className={`rounded px-2 py-1 text-xs capitalize transition ${
+                      className={`rounded px-2 py-1 text-[11px] font-medium capitalize transition ${
                         statusFilter === st
-                          ? "bg-indigo-600 text-white"
-                          : "text-slate-400 hover:bg-slate-800"
+                          ? "bg-zinc-800 text-white"
+                          : "text-zinc-500 hover:text-zinc-300"
                       }`}
                     >
                       {st}
                     </button>
                   ))}
                 </div>
+
+                <div className="flex items-center gap-1 text-[11px]">
+                  <span className="text-zinc-600 mr-1">Test:</span>
+                  <button
+                    onClick={() => handleSimulate("division")}
+                    disabled={simulating}
+                    className="rounded border border-zinc-800 px-1.5 py-0.5 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 disabled:opacity-40"
+                  >
+                    ZeroDiv
+                  </button>
+                  <button
+                    onClick={() => handleSimulate("keyerror")}
+                    disabled={simulating}
+                    className="rounded border border-zinc-800 px-1.5 py-0.5 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 disabled:opacity-40"
+                  >
+                    KeyErr
+                  </button>
+                  <button
+                    onClick={() => handleSimulate("timeout")}
+                    disabled={simulating}
+                    className="rounded border border-zinc-800 px-1.5 py-0.5 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 disabled:opacity-40"
+                  >
+                    Timeout
+                  </button>
+                </div>
               </div>
 
-              <div className="max-h-[600px] divide-y divide-slate-800 overflow-y-auto">
+              <div className="max-h-[620px] divide-y divide-zinc-800/60 overflow-y-auto">
                 {loading ? (
-                  <p className="p-6 text-center text-sm text-slate-400">Loading incidents...</p>
-                ) : incidents.length === 0 ? (
+                  <p className="p-8 text-center text-xs text-zinc-500">Loading stream...</p>
+                ) : filteredIncidents.length === 0 ? (
                   <div className="p-8 text-center">
-                    <p className="text-sm text-slate-300">No incidents yet.</p>
-                    <p className="mt-1 text-xs text-slate-500">
-                      Click one of the &quot;Simulate Crash&quot; buttons above to test ML clustering &amp; AI diagnosis!
+                    <p className="text-xs font-medium text-zinc-300">No matching incidents</p>
+                    <p className="mt-1 text-[11px] text-zinc-500">
+                      Click &quot;+ Ingest Error&quot; to paste a real stack trace, or use a quick test trigger.
                     </p>
                   </div>
                 ) : (
-                  incidents.map((inc) => (
-                    <button
-                      key={inc.id}
-                      onClick={() => handleSelect(inc.id)}
-                      className={`w-full px-4 py-3.5 text-left transition hover:bg-slate-800/60 ${
-                        selected?.id === inc.id ? "bg-slate-800/80 border-l-2 border-indigo-500" : ""
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                              SEVERITY_COLORS[inc.severity] || SEVERITY_COLORS.high
-                            }`}
-                          >
-                            {inc.severity}
-                          </span>
-                          <span className="text-xs font-medium text-indigo-300">
-                            {inc.service_name}
+                  filteredIncidents.map((inc) => {
+                    const isSelected = selected?.id === inc.id;
+                    return (
+                      <button
+                        key={inc.id}
+                        onClick={() => handleSelect(inc.id)}
+                        className={`w-full px-3.5 py-3 text-left transition ${
+                          isSelected
+                            ? "bg-zinc-900/90 border-l-2 border-l-zinc-100"
+                            : "hover:bg-zinc-900/40 border-l-2 border-l-transparent"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className={`h-2 w-2 shrink-0 rounded-full ${
+                                SEV_DOT[inc.severity] || "bg-zinc-500"
+                              }`}
+                            />
+                            <span className="truncate font-mono text-xs font-semibold text-zinc-100">
+                              {inc.error_type}
+                            </span>
+                            <span className="truncate rounded bg-zinc-800/80 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                              {inc.service_name}
+                            </span>
+                          </div>
+                          <span className="shrink-0 font-mono text-[11px] tabular-nums text-zinc-400">
+                            {inc.occurrence_count}×
                           </span>
                         </div>
-                        <span className="rounded-full bg-slate-800 px-2 py-0.5 text-xs font-semibold text-slate-200">
-                          ×{inc.occurrence_count}
-                        </span>
-                      </div>
-                      <p className="mt-1.5 truncate text-sm font-medium text-white">
-                        {inc.title}
-                      </p>
-                      <div className="mt-2 flex items-center justify-between text-[11px] text-slate-400">
-                        <span
-                          className={`rounded border px-1.5 py-0.5 capitalize ${
-                            STATUS_COLORS[inc.status] || STATUS_COLORS.open
-                          }`}
-                        >
-                          {inc.status}
-                        </span>
-                        <span>{new Date(inc.last_seen_at).toLocaleTimeString()}</span>
-                      </div>
-                    </button>
-                  ))
+
+                        <p className="mt-1.5 truncate text-xs text-zinc-400">{inc.title}</p>
+
+                        <div className="mt-2 flex items-center justify-between text-[10px] text-zinc-500">
+                          <span className="capitalize">{inc.status}</span>
+                          <span className="font-mono tabular-nums">
+                            {new Date(inc.last_seen_at).toLocaleTimeString()}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })
                 )}
               </div>
             </div>
           </section>
 
-          {/* Right: AI Detective Inspector */}
+          {/* Right: Incident Workbench */}
           <section className="lg:col-span-7">
             {selected ? (
-              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-800 pb-4">
-                  <div>
-                    <div className="flex items-center gap-2">
-                      <span className="text-xs font-mono text-slate-400">
-                        INCIDENT #{selected.id}
-                      </span>
-                      <span
-                        className={`rounded border px-2 py-0.5 text-[11px] font-semibold uppercase ${
-                          SEVERITY_COLORS[selected.severity]
-                        }`}
-                      >
+              <div className="rounded-lg border border-zinc-800/80 bg-[#0d0d10]">
+                {/* Incident Header */}
+                <div className="flex flex-wrap items-start justify-between gap-3 border-b border-zinc-800/80 px-5 py-4">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                      <span className="text-zinc-500">ISSUE-{selected.id}</span>
+                      <span className={`font-semibold uppercase ${SEV_TEXT[selected.severity]}`}>
                         {selected.severity}
                       </span>
-                      <span className="rounded bg-slate-800 px-2 py-0.5 text-xs text-slate-300">
-                        {selected.service_name}
-                      </span>
+                      <span className="text-zinc-700">•</span>
+                      <span className="text-zinc-300">{selected.service_name}</span>
+                      {selected.github_repo && (
+                        <>
+                          <span className="text-zinc-700">•</span>
+                          <span className="text-zinc-400">{selected.github_repo}</span>
+                        </>
+                      )}
                     </div>
-                    <h2 className="mt-2 text-lg font-semibold text-white">{selected.title}</h2>
+                    <h2 className="mt-1.5 text-base font-semibold text-white">{selected.title}</h2>
                   </div>
 
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      onClick={() => handleStatusChange("investigating")}
-                      className="rounded-md border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-xs text-indigo-300 hover:bg-indigo-500/20"
-                    >
-                      Investigating
-                    </button>
-                    <button
-                      onClick={() => handleStatusChange("resolved")}
-                      className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300 hover:bg-emerald-500/20"
-                    >
-                      Resolve
-                    </button>
+                  <div className="flex items-center gap-2">
+                    <div className="flex overflow-hidden rounded-md border border-zinc-800 text-[11px]">
+                      {(["open", "investigating", "resolved"] as const).map((st) => (
+                        <button
+                          key={st}
+                          onClick={() => handleStatusChange(st)}
+                          className={`px-2.5 py-1 capitalize transition ${
+                            selected.status === st
+                              ? "bg-zinc-800 font-medium text-white"
+                              : "bg-transparent text-zinc-500 hover:text-zinc-300"
+                          }`}
+                        >
+                          {st}
+                        </button>
+                      ))}
+                    </div>
                     <button
                       onClick={handleReanalyze}
                       disabled={analyzing}
-                      className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+                      className="rounded-md border border-zinc-700 bg-zinc-800 px-2.5 py-1 text-[11px] font-medium text-zinc-100 transition hover:bg-zinc-700 disabled:opacity-50"
                     >
-                      {analyzing ? "Analyzing..." : "Re-run AI Detective"}
+                      {analyzing ? "Analyzing..." : "Re-run Detective"}
                     </button>
                   </div>
                 </div>
 
-                {/* Tabs */}
-                <div className="mt-4 flex gap-4 border-b border-slate-800 text-xs font-medium">
+                {/* Workbench Tabs */}
+                <div className="flex gap-5 border-b border-zinc-800/80 px-5 text-xs">
                   <button
                     onClick={() => setActiveTab("diagnosis")}
-                    className={`pb-2.5 transition ${
+                    className={`border-b-2 py-2.5 font-medium transition ${
                       activeTab === "diagnosis"
-                        ? "border-b-2 border-indigo-500 text-white"
-                        : "text-slate-400 hover:text-slate-200"
+                        ? "border-zinc-100 text-white"
+                        : "border-transparent text-zinc-500 hover:text-zinc-300"
                     }`}
                   >
-                    AI Root-Cause Diagnosis
+                    Root-Cause Diagnosis
                   </button>
                   <button
                     onClick={() => setActiveTab("stack")}
-                    className={`pb-2.5 transition ${
+                    className={`border-b-2 py-2.5 font-medium transition ${
                       activeTab === "stack"
-                        ? "border-b-2 border-indigo-500 text-white"
-                        : "text-slate-400 hover:text-slate-200"
+                        ? "border-zinc-100 text-white"
+                        : "border-transparent text-zinc-500 hover:text-zinc-300"
                     }`}
                   >
-                    Recent Logs ({selected.logs.length})
+                    Events ({selected.logs.length})
                   </button>
                   <button
                     onClick={() => setActiveTab("ml")}
-                    className={`pb-2.5 transition ${
+                    className={`border-b-2 py-2.5 font-medium transition ${
                       activeTab === "ml"
-                        ? "border-b-2 border-indigo-500 text-white"
-                        : "text-slate-400 hover:text-slate-200"
+                        ? "border-zinc-100 text-white"
+                        : "border-transparent text-zinc-500 hover:text-zinc-300"
                     }`}
                   >
-                    ML Clustering Signature
+                    ML Signature
                   </button>
                 </div>
 
-                {/* Tab Content */}
-                {activeTab === "diagnosis" && (
-                  <div className="mt-4 space-y-4">
-                    {selected.analysis ? (
-                      <>
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                          <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-                            <p className="text-[11px] text-slate-400">Suspect File</p>
-                            <p className="mt-1 truncate font-mono text-xs text-amber-300">
-                              {selected.analysis.suspect_file || "Unknown"}
-                            </p>
+                {/* Tab Body */}
+                <div className="p-5">
+                  {activeTab === "diagnosis" && (
+                    <div className="space-y-4">
+                      {selected.analysis ? (
+                        <>
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                            <div className="rounded-md border border-zinc-800 bg-[#09090b] p-3">
+                              <p className="text-[10px] uppercase tracking-wider text-zinc-500">
+                                Suspect Location
+                              </p>
+                              <p className="mt-1 truncate font-mono text-xs text-amber-300">
+                                {selected.analysis.suspect_file || "Not localized"}
+                              </p>
+                            </div>
+                            <div className="rounded-md border border-zinc-800 bg-[#09090b] p-3">
+                              <p className="text-[10px] uppercase tracking-wider text-zinc-500">
+                                Suspect Commit
+                              </p>
+                              <p className="mt-1 font-mono text-xs text-zinc-200">
+                                {selected.analysis.suspect_commit_sha || "No repo commits"}
+                              </p>
+                            </div>
+                            <div className="rounded-md border border-zinc-800 bg-[#09090b] p-3">
+                              <p className="text-[10px] uppercase tracking-wider text-zinc-500">
+                                Engine / Confidence
+                              </p>
+                              <p className="mt-1 truncate font-mono text-xs text-emerald-400">
+                                {Math.round(selected.analysis.confidence * 100)}% •{" "}
+                                {selected.analysis.model}
+                              </p>
+                            </div>
                           </div>
-                          <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-                            <p className="text-[11px] text-slate-400">Suspect Commit</p>
-                            <p className="mt-1 font-mono text-xs text-indigo-300">
-                              {selected.analysis.suspect_commit_sha || "No repo linked"}
-                            </p>
-                          </div>
-                          <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">
-                            <p className="text-[11px] text-slate-400">Confidence / Model</p>
-                            <p className="mt-1 text-xs text-emerald-300">
-                              {Math.round(selected.analysis.confidence * 100)}% ({selected.analysis.model})
-                            </p>
-                          </div>
-                        </div>
 
-                        <div className="rounded-lg border border-indigo-500/30 bg-indigo-500/5 p-4">
-                          <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-300">
-                            Root-Cause Summary
-                          </h3>
-                          <p className="mt-1.5 text-sm font-medium text-white">
-                            {selected.analysis.root_cause_summary}
-                          </p>
-                          <p className="mt-2 text-sm leading-relaxed text-slate-300">
-                            {selected.analysis.plain_english_explanation}
-                          </p>
-                        </div>
+                          <div className="rounded-md border border-zinc-800 bg-[#09090b] p-4">
+                            <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                              Diagnosis
+                            </p>
+                            <p className="mt-1.5 text-sm font-medium text-white">
+                              {selected.analysis.root_cause_summary}
+                            </p>
+                            <p className="mt-2 text-xs leading-relaxed text-zinc-400">
+                              {selected.analysis.plain_english_explanation}
+                            </p>
+                          </div>
 
-                        <div>
-                          <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-emerald-400">
-                            Suggested Code Fix
-                          </h3>
-                          <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-4 font-mono text-xs text-emerald-300">
-                            {selected.analysis.suggested_fix}
+                          <div>
+                            <div className="mb-1.5 flex items-center justify-between">
+                              <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+                                Suggested Patch
+                              </p>
+                              <button
+                                onClick={copyFix}
+                                className="text-[11px] text-zinc-400 hover:text-white"
+                              >
+                                {copiedFix ? "Copied" : "Copy snippet"}
+                              </button>
+                            </div>
+                            <pre className="overflow-x-auto rounded-md border border-zinc-800 bg-[#09090b] p-3.5 font-mono text-xs text-emerald-300">
+                              {selected.analysis.suggested_fix}
+                            </pre>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="rounded-md border border-zinc-800 bg-[#09090b] p-6 text-center">
+                          <p className="text-xs text-zinc-400">Diagnosis pending.</p>
+                          <button
+                            onClick={handleReanalyze}
+                            className="mt-3 rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-950 hover:bg-white"
+                          >
+                            Run Detective Now
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {activeTab === "stack" && (
+                    <div className="max-h-[450px] space-y-3 overflow-y-auto">
+                      {selected.logs.map((log) => (
+                        <div
+                          key={log.id}
+                          className="rounded-md border border-zinc-800 bg-[#09090b] p-3.5"
+                        >
+                          <div className="flex items-center justify-between font-mono text-[10px] text-zinc-500">
+                            <span>
+                              EVT-{log.id} • cosine={(log.similarity_score * 100).toFixed(1)}%
+                            </span>
+                            <span>{new Date(log.created_at).toLocaleString()}</span>
+                          </div>
+                          <p className="mt-1.5 text-xs font-medium text-red-300">{log.message}</p>
+                          <pre className="mt-2 overflow-x-auto font-mono text-[11px] leading-relaxed text-zinc-300">
+                            {log.stack_trace}
                           </pre>
                         </div>
-                      </>
-                    ) : (
-                      <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-6 text-center">
-                        <p className="text-sm text-slate-300">Analysis is pending or not run yet.</p>
-                        <button
-                          onClick={handleReanalyze}
-                          className="mt-3 rounded-md bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
-                        >
-                          Run AI Detective Now
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
+                      ))}
+                    </div>
+                  )}
 
-                {activeTab === "stack" && (
-                  <div className="mt-4 space-y-3 max-h-[420px] overflow-y-auto">
-                    {selected.logs.map((log) => (
-                      <div
-                        key={log.id}
-                        className="rounded-lg border border-slate-800 bg-slate-950 p-3"
-                      >
-                        <div className="flex items-center justify-between text-[11px] text-slate-400">
-                          <span>
-                            Log #{log.id} • Similarity: {(log.similarity_score * 100).toFixed(1)}%
-                          </span>
-                          <span>{new Date(log.created_at).toLocaleString()}</span>
-                        </div>
-                        <p className="mt-1 text-xs font-medium text-rose-300">{log.message}</p>
-                        <pre className="mt-2 overflow-x-auto font-mono text-[11px] text-slate-300">
-                          {log.stack_trace}
-                        </pre>
-                      </div>
-                    ))}
-                  </div>
-                )}
-
-                {activeTab === "ml" && (
-                  <div className="mt-4 space-y-3">
-                    <p className="text-xs text-slate-400">
-                      CrashLens strips dynamic IDs, UUIDs, IPs, and timestamps before computing TF-IDF
-                      cosine similarity so 1,000 identical crashes collapse into 1 incident:
-                    </p>
-                    <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg border border-slate-800 bg-slate-950 p-4 font-mono text-xs text-sky-300">
-                      {selected.normalized_signature}
-                    </pre>
-                  </div>
-                )}
+                  {activeTab === "ml" && (
+                    <div className="space-y-3">
+                      <p className="text-xs text-zinc-400">
+                        Dynamic tokens (UUIDs, timestamps, IPs, hex pointers, numeric IDs) are stripped
+                        before TF-IDF cosine clustering:
+                      </p>
+                      <pre className="overflow-x-auto whitespace-pre-wrap rounded-md border border-zinc-800 bg-[#09090b] p-4 font-mono text-xs text-zinc-300">
+                        {selected.normalized_signature}
+                      </pre>
+                    </div>
+                  )}
+                </div>
               </div>
             ) : (
-              <div className="flex h-full min-h-[400px] items-center justify-center rounded-xl border border-dashed border-slate-800 bg-slate-900/30 p-8 text-center">
+              <div className="flex min-h-[420px] items-center justify-center rounded-lg border border-dashed border-zinc-800 bg-[#0d0d10] p-8 text-center">
                 <div>
-                  <p className="text-sm font-medium text-slate-300">
-                    Select an incident or simulate a crash
-                  </p>
-                  <p className="mt-1 text-xs text-slate-500">
-                    Click &quot;ZeroDivision&quot;, &quot;Webhook KeyError&quot;, or &quot;DB Timeout&quot; in the top right to see
-                    real-time clustering &amp; AI diagnosis.
+                  <p className="text-sm font-medium text-zinc-300">No incident selected</p>
+                  <p className="mt-1 text-xs text-zinc-500">
+                    Click <span className="text-zinc-300">+ Ingest Error</span> to submit a real stack
+                    trace or use a quick test trigger on the left.
                   </p>
                 </div>
               </div>
@@ -479,6 +628,156 @@ export default function CrashLensDashboard() {
           </section>
         </div>
       </main>
+
+      {/* Modal: Ingest Real Error */}
+      {showIngestModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-xl rounded-lg border border-zinc-800 bg-[#0d0d10] p-5 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+              <h3 className="text-sm font-semibold text-white">Ingest Real Error &amp; Correlate Repo</h3>
+              <button
+                onClick={() => setShowIngestModal(false)}
+                className="text-xs text-zinc-500 hover:text-zinc-200"
+              >
+                Close
+              </button>
+            </div>
+            <form onSubmit={handleCustomSubmit} className="mt-4 space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-zinc-400">Service Name</label>
+                  <input
+                    required
+                    value={customService}
+                    onChange={(e) => setCustomService(e.target.value)}
+                    className="w-full rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-zinc-100 outline-none focus:border-zinc-600"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">GitHub Repo (owner/repo)</label>
+                  <input
+                    value={customRepo}
+                    onChange={(e) => setCustomRepo(e.target.value)}
+                    placeholder="e.g. tiangolo/fastapi"
+                    className="w-full rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-zinc-100 outline-none focus:border-zinc-600"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="mb-1 block text-zinc-400">Error Type</label>
+                  <input
+                    required
+                    value={customErrorType}
+                    onChange={(e) => setCustomErrorType(e.target.value)}
+                    className="w-full rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 font-mono text-zinc-100 outline-none focus:border-zinc-600"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">Environment</label>
+                  <input
+                    value={customEnv}
+                    onChange={(e) => setCustomEnv(e.target.value)}
+                    className="w-full rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-zinc-100 outline-none focus:border-zinc-600"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-zinc-400">Severity</label>
+                  <select
+                    value={customSeverity}
+                    onChange={(e) =>
+                      setCustomSeverity(e.target.value as "critical" | "high" | "medium" | "low")
+                    }
+                    className="w-full rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-zinc-100 outline-none focus:border-zinc-600"
+                  >
+                    <option value="critical">critical</option>
+                    <option value="high">high</option>
+                    <option value="medium">medium</option>
+                    <option value="low">low</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-zinc-400">Error Message</label>
+                <input
+                  required
+                  value={customMessage}
+                  onChange={(e) => setCustomMessage(e.target.value)}
+                  className="w-full rounded border border-zinc-800 bg-[#09090b] px-2.5 py-1.5 text-zinc-100 outline-none focus:border-zinc-600"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-zinc-400">Stack Trace</label>
+                <textarea
+                  required
+                  rows={5}
+                  value={customTrace}
+                  onChange={(e) => setCustomTrace(e.target.value)}
+                  className="w-full rounded border border-zinc-800 bg-[#09090b] p-2.5 font-mono text-[11px] text-zinc-200 outline-none focus:border-zinc-600"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowIngestModal(false)}
+                  className="rounded border border-zinc-800 px-3 py-1.5 text-zinc-400 hover:text-white"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={submittingCustom}
+                  className="rounded bg-zinc-100 px-4 py-1.5 font-semibold text-zinc-950 hover:bg-white disabled:opacity-50"
+                >
+                  {submittingCustom ? "Ingesting..." : "Send & Diagnose"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: SDK Integration */}
+      {showSdkModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-xl rounded-lg border border-zinc-800 bg-[#0d0d10] p-5 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+              <h3 className="text-sm font-semibold text-white">Connect Any Real Python App</h3>
+              <button
+                onClick={() => setShowSdkModal(false)}
+                className="text-xs text-zinc-500 hover:text-zinc-200"
+              >
+                Close
+              </button>
+            </div>
+            <p className="mt-3 text-xs text-zinc-400">
+              Drop this snippet into any FastAPI, Django, or Python script to stream real exceptions
+              into your live CrashLens instance:
+            </p>
+            <div className="mt-3">
+              <div className="mb-1.5 flex justify-end">
+                <button
+                  onClick={() => {
+                    navigator.clipboard.writeText(sdkSnippet);
+                    setCopiedSdk(true);
+                    setTimeout(() => setCopiedSdk(false), 1500);
+                  }}
+                  className="text-[11px] text-zinc-400 hover:text-white"
+                >
+                  {copiedSdk ? "Copied!" : "Copy Python snippet"}
+                </button>
+              </div>
+              <pre className="overflow-x-auto rounded-md border border-zinc-800 bg-[#09090b] p-3.5 font-mono text-[11px] text-emerald-300">
+                {sdkSnippet}
+              </pre>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

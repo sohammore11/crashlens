@@ -56,11 +56,21 @@ export interface StatsOverview {
   recent_timeline: { time: string; logs: number }[];
 }
 
+export interface CustomLogPayload {
+  service_name: string;
+  environment: string;
+  error_type: string;
+  message: string;
+  stack_trace: string;
+  github_repo?: string;
+  severity: "critical" | "high" | "medium" | "low";
+}
+
 export const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
 export async function fetchStats(): Promise<StatsOverview> {
   const res = await fetch(`${API_BASE}/api/v1/stats`, { cache: "no-store" });
-  if (!res.ok) throw new Error("Failed to fetch stats");
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
@@ -71,13 +81,13 @@ export async function fetchIncidents(statusFilter?: string): Promise<Incident[]>
   }
   const qs = params.toString() ? `?${params.toString()}` : "";
   const res = await fetch(`${API_BASE}/api/v1/incidents${qs}`, { cache: "no-store" });
-  if (!res.ok) throw new Error("Failed to fetch incidents");
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
 export async function fetchIncidentDetail(id: number): Promise<IncidentDetail> {
   const res = await fetch(`${API_BASE}/api/v1/incidents/${id}`, { cache: "no-store" });
-  if (!res.ok) throw new Error("Failed to fetch incident detail");
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
@@ -90,7 +100,7 @@ export async function updateIncidentStatus(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ status }),
   });
-  if (!res.ok) throw new Error("Failed to update status");
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
@@ -98,7 +108,22 @@ export async function triggerAnalysis(id: number): Promise<AnalysisReport> {
   const res = await fetch(`${API_BASE}/api/v1/incidents/${id}/analyze`, {
     method: "POST",
   });
-  if (!res.ok) throw new Error("Failed to run AI analysis");
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+export async function ingestCustomLog(payload: CustomLogPayload) {
+  const res = await fetch(`${API_BASE}/api/v1/logs`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ...payload,
+      level: "ERROR",
+      github_repo: payload.github_repo?.trim() || null,
+      auto_analyze: true,
+    }),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
@@ -113,6 +138,7 @@ export async function simulateCrash(kind: "division" | "keyerror" | "timeout") {
       stack_trace:
         'Traceback (most recent call last):\n  File "/app/services/checkout.py", line 88, in apply_cart_discount\n    per_item = total_amount / item_count\nZeroDivisionError: float division by zero',
       commit_sha: "c4f8a12",
+      github_repo: "sohammore11/crashlens",
       severity: "critical",
       auto_analyze: true,
     },
@@ -125,6 +151,7 @@ export async function simulateCrash(kind: "division" | "keyerror" | "timeout") {
       stack_trace:
         'Traceback (most recent call last):\n  File "/app/webhooks/razorpay.py", line 41, in handle_payment\n    email = payload["customer"]["email"]\nKeyError: \'customer\'',
       commit_sha: "9d2e7b0",
+      github_repo: "sohammore11/crashlens",
       severity: "high",
       auto_analyze: true,
     },
@@ -137,6 +164,7 @@ export async function simulateCrash(kind: "division" | "keyerror" | "timeout") {
       stack_trace:
         'Traceback (most recent call last):\n  File "/app/db/inventory_repo.py", line 112, in reserve_stock\n    row = await conn.fetchrow("SELECT * FROM stock WHERE id=$1", sku_id)\nTimeoutError: connection timed out after 5000ms',
       commit_sha: "f31b09e",
+      github_repo: "sohammore11/crashlens",
       severity: "high",
       auto_analyze: true,
     },
@@ -147,6 +175,6 @@ export async function simulateCrash(kind: "division" | "keyerror" | "timeout") {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(presets[kind]),
   });
-  if (!res.ok) throw new Error("Failed to ingest simulated crash");
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
